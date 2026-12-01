@@ -171,19 +171,10 @@ public static class WindowsNotification
     {
         Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
         {
-            if (Application.Current.MainWindow is not Window window)
+            if (Application.Current.MainWindow is MainWindow window)
             {
-                return;
+                window.ShowFromTray();
             }
-
-            window.Show();
-            window.ShowInTaskbar = true;
-            if (window.WindowState == WindowState.Minimized)
-            {
-                window.WindowState = WindowState.Normal;
-            }
-
-            window.Activate();
         }));
     }
 

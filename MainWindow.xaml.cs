@@ -306,9 +306,10 @@ public partial class MainWindow : Window
     {
         _hideToTrayAfterRender = false;
         App.ConsumeInitialNotificationSuppression();
+        // 첫 트레이 렌더에서만 활성화를 억제합니다. 최대화된 창은 ShowActivated가 true여야 다시 열 수 있습니다.
+        ShowActivated = true;
         Opacity = 1;
         ShowInTaskbar = true;
-        Visibility = Visibility.Visible;
         Show();
         if (WindowState == WindowState.Minimized)
         {

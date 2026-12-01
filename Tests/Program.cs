@@ -7,6 +7,7 @@ using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using System.Xml.Linq;
 using Microsoft.Web.WebView2.Core;
 using Amaranth10API.Helpers;
 using Amaranth10API.Models;
@@ -61,7 +62,7 @@ internal static class Program
         Run("받은메일 목록 실제 XAML 레이아웃", MailTests.Layout);
         Run("메일 단일 창 전환·목록 복귀·설정·로그아웃", MailTests.EmbeddedNavigation);
         Run("업데이트 팝업 좌측 체크박스와 취소·초기화", UpdateDialog);
-        Run("명시적 트레이 시작의 WPF 창 숨김", TrayWindow);
+        Run("트레이 시작 후 최대화한 창을 트레이와 알림에서 복원", TrayWindow);
         Run("토스트 알림 시간·쌓기·맨 위 표시·x 닫기", ToastNotification);
         Run("홈 요약: 미작성 수·최근 메일·화면 이동", HomeSummary);
         Run("교육 신청서·교육결과보고서 구분·기간·짝짓기·미작성 표시", EducationReports);
@@ -503,9 +504,18 @@ internal static class Program
 
     private static void DashboardLayout()
     {
-        // Application.Run/Window.Show를 호출하지 않으므로 자동 로그인·ERP 호출은 실행되지 않습니다.
-        var app = new App();
-        app.InitializeComponent();
+        // 실제 창을 여는 테스트에는 앱의 스타일만 로드합니다. App.OnStartup은 사용자의 시작 프로그램을 등록합니다.
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        using var xaml = typeof(Program).Assembly.GetManifestResourceStream("TestApp.xaml")!;
+        XElement definition = XElement.Load(xaml);
+        XNamespace wpf = definition.Name.Namespace;
+        var resources = new XElement(wpf + "ResourceDictionary",
+            definition.Attributes().Where(a => a.IsNamespaceDeclaration),
+            definition.Element(wpf + "Application.Resources")!.Elements());
+        using var xml = resources.CreateReader();
+        using var reader = new System.Xaml.XamlXmlReader(xml, System.Windows.Markup.XamlReader.GetWpfSchemaContext(),
+            new System.Xaml.XamlXmlReaderSettings { LocalAssembly = typeof(App).Assembly });
+        app.Resources = (ResourceDictionary)System.Windows.Markup.XamlReader.Load(reader);
         var store = new NotificationSnoozeStore(utcNow: () => Start);
         var dashboard = Dashboard(FixtureClient(), store);
         typeof(DashboardViewModel).GetField("_isBusy", Private)!.SetValue(dashboard, false);
@@ -666,19 +676,41 @@ internal static class Program
     private static void TrayWindow()
     {
         var mode = typeof(App).GetProperty(nameof(App.StartedInTray))!;
+        var previousMode = mode.GetValue(null);
+        var app = Application.Current;
+        var previousWindow = app.MainWindow;
         var previousBalloon = WindowsNotification.TrayBalloon;
         MainWindow? window = null;
         try
         {
             mode.SetValue(null, true);
-            window = new MainWindow(); // Show/Loaded를 실행하지 않아 로그인하지 않습니다.
+            window = new MainWindow();
+            // 창을 실제로 표시하되 로그인 화면의 ERP 연결은 시작하지 않습니다.
+            ((Frame)window.FindName("RootFrame")).Navigate(new Page());
+            app.MainWindow = window;
             Assert(!window.ShowInTaskbar && !window.ShowActivated && window.Opacity == 0, "--tray는 표시 설정과 관계없이 시작 화면을 숨겨야 합니다.");
             typeof(MainWindow).GetMethod("HideToTrayAfterFirstRender", Private)!.Invoke(window, new object?[] { null, EventArgs.Empty });
             Assert(window.Visibility == Visibility.Hidden && !window.ShowInTaskbar && window.Opacity == 1, "첫 렌더링 후 창을 숨기고 이후 복원할 수 있어야 합니다.");
+
+            window.ShowFromTray();
+            window.WindowState = WindowState.Maximized;
+            window.Close();
+            Assert(!window.IsVisible && !window.ShowInTaskbar, "최대화 상태에서 닫으면 트레이로 숨겨야 합니다.");
+            window.ShowFromTray();
+            Assert(window.IsVisible && window.ShowInTaskbar && window.WindowState == WindowState.Maximized,
+                "트레이에서 다시 열면 최대화 상태를 유지해야 합니다.");
+
+            window.Close();
+            WindowsNotification.TrayBalloon = (_, _) => { };
+            WindowsNotification.ShowMissingReports(1, 0, showGui: true);
+            app.Dispatcher.Invoke(DispatcherPriority.Background, new Action(() => { }));
+            Assert(window.IsVisible && window.ShowInTaskbar && window.WindowState == WindowState.Maximized,
+                "GUI 알림으로 다시 열어도 최대화 상태를 유지해야 합니다.");
         }
         finally
         {
-            mode.SetValue(null, false);
+            mode.SetValue(null, previousMode);
+            app.MainWindow = previousWindow;
             if (window != null)
             {
                 ((DispatcherTimer)typeof(MainWindow).GetField("_updateTimer", Private)!.GetValue(window)!).Stop();
