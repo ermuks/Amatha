@@ -60,8 +60,12 @@ public sealed partial class AmaranthClient
         return request;
     }
 
-    public async Task DownloadMailAttachmentAsync(AmaranthSession session, MailBody body, MailAttachment attachment,
-        string destination, IProgress<long>? progress = null, CancellationToken cancellationToken = default, bool overwrite = true)
+    public Task DownloadMailAttachmentAsync(AmaranthSession session, MailBody body, MailAttachment attachment,
+        string destination, IProgress<long>? progress = null, CancellationToken cancellationToken = default, bool overwrite = true) =>
+        SaveMailAttachmentAsAsync(session, body, attachment, _ => destination, progress, cancellationToken, overwrite);
+
+    public async Task<string?> SaveMailAttachmentAsAsync(AmaranthSession session, MailBody body, MailAttachment attachment,
+        Func<string, string?> selectDestination, IProgress<long>? progress = null, CancellationToken cancellationToken = default, bool overwrite = true)
     {
         if (session == null) throw new ArgumentNullException(nameof(session));
         if (body == null) throw new ArgumentNullException(nameof(body));
@@ -69,6 +73,14 @@ public sealed partial class AmaranthClient
         if (body.Id <= 0 || string.IsNullOrWhiteSpace(body.MailboxEmail) || string.IsNullOrWhiteSpace(body.EmployeeSequence)
             || !attachment.CanDownload || !body.Attachments.Contains(attachment))
             throw new InvalidOperationException("첨부파일 정보를 확인할 수 없습니다. 메일을 다시 불러와 주세요.");
+        cancellationToken.ThrowIfCancellationRequested();
+        string name = MailAttachmentFile.SuggestedName(attachment.FileName);
+        string? destination = null;
+        if (MailAttachmentFile.HasFileExtension(name))
+        {
+            destination = selectDestination(name);
+            if (destination == null) return null;
+        }
         using var request = CreateMailRequest(session, "/mail/mail002A37", new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["fileSn"] = attachment.FileId,
@@ -89,6 +101,23 @@ public sealed partial class AmaranthClient
         if (!isFile && (type.IndexOf("json", StringComparison.OrdinalIgnoreCase) >= 0
             || type.Equals("text/html", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("파일 대신 오류 응답을 받았습니다. 다시 로그인 후 시도해 주세요.");
+        if (destination == null)
+        {
+            // 목록에 확장자가 없으면 같은 다운로드 응답에서 원래 파일명을 확인한 뒤 저장 경로를 정합니다.
+            string? header = disposition?.FileNameStar ?? disposition?.FileName;
+            if (!string.IsNullOrWhiteSpace(header))
+            {
+                string headerName = MailAttachmentFile.SuggestedName(header!.Trim('"'));
+                name = string.IsNullOrWhiteSpace(attachment.FileName) || name == MailAttachmentFile.UnnamedFile
+                    ? headerName : MailAttachmentFile.SuggestedName(name, Path.GetExtension(headerName));
+            }
+            timeout.Token.ThrowIfCancellationRequested();
+            timeout.CancelAfter(Timeout.Infinite);
+            destination = selectDestination(name);
+            if (destination == null) return null;
+            timeout.CancelAfter(TimeSpan.FromMinutes(10));
+        }
+        timeout.Token.ThrowIfCancellationRequested();
         using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
         // .NET Framework의 네트워크 스트림은 ReadAsync 취소만으로 대기가 끝나지 않을 수 있습니다.
         using var registration = timeout.Token.Register(() => stream.Dispose());
@@ -97,6 +126,7 @@ public sealed partial class AmaranthClient
             // fileList.fileSize는 MIME 인코딩된 크기일 수 있어 다운로드 길이 검증에 사용하지 않습니다.
             await MailAttachmentFile.SaveAsync(stream, destination, response.Content.Headers.ContentLength,
                 progress, timeout.Token, overwrite).ConfigureAwait(false);
+            return destination;
         }
         catch (Exception) when (timeout.IsCancellationRequested)
         {
@@ -122,9 +152,9 @@ public sealed partial class AmaranthClient
             bytes.Report(0);
             try
             {
-                string destination = MailAttachmentFile.AvailablePath(folder, attachment.FileName);
                 // 저장 직전 다른 작업이 같은 경로에 파일을 만들어도 덮어쓰지 않습니다.
-                await DownloadMailAttachmentAsync(session, body, attachment, destination, bytes, cancellationToken, overwrite: false).ConfigureAwait(false);
+                await SaveMailAttachmentAsAsync(session, body, attachment, name => MailAttachmentFile.AvailablePath(folder, name),
+                    bytes, cancellationToken, overwrite: false).ConfigureAwait(false);
                 result.SavedCount++;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -185,6 +215,8 @@ public sealed partial class AmaranthClient
         foreach (var file in files.EnumerateArray())
         {
             string name = WebUtility.HtmlDecode(GetString(file, "originalFileName"));
+            name = MailAttachmentFile.SuggestedName(string.IsNullOrWhiteSpace(name) ? MailAttachmentFile.UnnamedFile : name,
+                GetString(file, "fileExtsn"));
             string size = GetString(file, "fileSize");
             long? sizeBytes = null;
             if (long.TryParse(size, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bytes) && bytes >= 0)
@@ -193,7 +225,7 @@ public sealed partial class AmaranthClient
                 size = bytes >= 1048576 ? $"{bytes / 1048576.0:0.#} MB" : bytes >= 1024 ? $"{bytes / 1024.0:0.#} KB" : $"{bytes} B";
             }
             result.Add(new MailAttachment { FileId = GetString(file, "fileSn"),
-                FileName = string.IsNullOrWhiteSpace(name) ? "이름 없는 첨부파일" : name, SizeText = size, SizeBytes = sizeBytes });
+                FileName = name, SizeText = size, SizeBytes = sizeBytes });
         }
         return result;
     }

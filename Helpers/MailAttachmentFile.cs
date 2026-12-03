@@ -1,24 +1,42 @@
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace Amaranth10API.Helpers;
 
 public static class MailAttachmentFile
 {
-    public static string SuggestedName(string name)
+    internal const string UnnamedFile = "이름 없는 첨부파일";
+    private static readonly Regex ExtensionFormat = new(@"\A[A-Za-z0-9][A-Za-z0-9_+-]*(?:\.[A-Za-z0-9][A-Za-z0-9_+-]*)*\z");
+    private static readonly Regex RevisionNumber = new(@"\A[vV]?[0-9]+\z");
+
+    internal static bool HasFileExtension(string name)
+    {
+        string suffix = Path.GetExtension(name).TrimStart('.');
+        // '원가.v2', '회의록.12.03'처럼 마지막 점 뒤에 차수나 날짜가 오는 파일명도 있습니다.
+        return ExtensionFormat.IsMatch(suffix) && !RevisionNumber.IsMatch(suffix);
+    }
+
+    public static string SuggestedName(string name) => SuggestedName(name, null);
+
+    internal static string SuggestedName(string name, string? extension)
     {
         // 메일의 파일명으로 저장 폴더를 지정하거나 벗어나지 않도록 이름 부분만 사용합니다.
         string file = name.Replace('\\', '/').Split('/').Last();
         foreach (char invalid in Path.GetInvalidFileNameChars()) file = file.Replace(invalid, '_');
-        file = file.Trim().TrimEnd('.');
+        file = file.Trim().TrimEnd(' ', '.');
         if (string.IsNullOrWhiteSpace(file)) file = "첨부파일";
+        string suffix = (extension ?? "").Trim().TrimStart('.');
+        if (suffix.Length <= 20 && ExtensionFormat.IsMatch(suffix) && !HasFileExtension(file)
+            && !file.EndsWith("." + suffix, StringComparison.OrdinalIgnoreCase))
+            file += "." + suffix;
         string stem = file.Split('.')[0].TrimEnd().ToUpperInvariant();
         if (new[] { "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9" }.Contains(stem)) file = "_" + file;
         if (file.Length > 180)
         {
-            string extension = Path.GetExtension(file);
-            if (extension.Length > 20) extension = "";
-            file = file.Substring(0, 180 - extension.Length) + extension;
+            string ending = Path.GetExtension(file);
+            if (ending.Length > 21) ending = "";
+            file = file.Substring(0, 180 - ending.Length) + ending;
         }
         return file;
     }

@@ -157,17 +157,23 @@ public partial class MailBodyView : UserControl, IDisposable
         public IntPtr Handle { get; }
     }
 
+    private static Microsoft.Win32.SaveFileDialog CreateAttachmentSaveDialog(string suggestedName) => new()
+    {
+        Title = "첨부파일 저장", FileName = suggestedName, Filter = "모든 파일 (*.*)|*.*",
+        DefaultExt = Path.GetExtension(suggestedName), AddExtension = true, CheckPathExists = true, OverwritePrompt = true
+    };
+
     private async void Download_Click(object sender, RoutedEventArgs e)
     {
         if (_closed || _loading || _downloadCts != null || _body == null
             || sender is not FrameworkElement element || element.DataContext is not MailAttachment attachment) return;
-        var dialog = new Microsoft.Win32.SaveFileDialog
-        {
-            Title = "첨부파일 저장", FileName = MailAttachmentFile.SuggestedName(attachment.FileName),
-            Filter = "모든 파일 (*.*)|*.*", AddExtension = false, CheckPathExists = true, OverwritePrompt = true
-        };
-        if (dialog.ShowDialog(Window.GetWindow(this)) != true || _closed) return;
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        string? SelectDestination(string name) => Dispatcher.Invoke(() =>
+        {
+            if (_closed || cancellation.IsCancellationRequested) return null;
+            var dialog = CreateAttachmentSaveDialog(name);
+            return dialog.ShowDialog(Window.GetWindow(this)) == true ? dialog.FileName : null;
+        });
         BeginDownload(cancellation);
         var progress = new Progress<long>(received =>
         {
@@ -176,8 +182,8 @@ public partial class MailBodyView : UserControl, IDisposable
         });
         try
         {
-            await _client.DownloadMailAttachmentAsync(_session, _body, attachment, dialog.FileName, progress, cancellation.Token);
-            if (!_closed) DownloadStatusText.Text = "저장 완료 · " + Path.GetFileName(dialog.FileName);
+            string? savedPath = await _client.SaveMailAttachmentAsAsync(_session, _body, attachment, SelectDestination, progress, cancellation.Token);
+            if (!_closed) DownloadStatusText.Text = savedPath == null ? "다운로드를 취소했습니다." : "저장 완료 · " + Path.GetFileName(savedPath);
         }
         catch (OperationCanceledException)
         {

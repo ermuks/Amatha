@@ -16,8 +16,9 @@ using Amaranth10API.Views;
 namespace Amaranth10API.Tests;
 internal static class MailBodyTests
 {
-    private static string Fixture(string html = "<table><tr><td>본문 테스트</td></tr></table><script>window.injected=true</script>") => JsonSerializer.Serialize(new {
-        resultCode=0, resultData=new { code="0", muid=123, mime=new { body=new { html, plain="일반 본문 <텍스트>" }, fileList=new object[0] },
+    internal static string Fixture(string html = "<table><tr><td>본문 테스트</td></tr></table><script>window.injected=true</script>",
+        object[]? files = null) => JsonSerializer.Serialize(new {
+        resultCode=0, resultData=new { code="0", muid=123, mime=new { body=new { html, plain="일반 본문 <텍스트>" }, fileList=files ?? Array.Empty<object>() },
         decodeMime=new { subject="메일 제목", from="Sender &lt;sender@example.com&gt;", to="받는 사람", date="2026-11-13 06:56", email="test@example.com", empSeq="77" } } });
     private static void Check(bool value, string message) { if (!value) throw new Exception(message); }
     private sealed class Handler : HttpMessageHandler
@@ -33,11 +34,14 @@ internal static class MailBodyTests
             if (Path == "/mail/mail002A37")
             {
                 await Task.Delay(100, cancellationToken);
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[] { 1, 2, 3 }) };
+                var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[] { 1, 2, 3 }) };
+                response.Content.Headers.ContentDisposition = new System.Net.Http.Headers.ContentDispositionHeaderValue("attachment") { FileName = "download.txt" };
+                return response;
             }
-            string response = WithAttachments ? Fixture("<table><tr><td>본문 테스트</td></tr></table><img id='remote-image' src='https://mail-images.example.test/pixel.png'><script>window.injected=true</script>") : Fixture();
-            if (WithAttachments) response = response.Replace("\"fileList\":[]", "\"fileList\":[{\"originalFileName\":\"검증용 도면.pdf\",\"fileSize\":\"2048\",\"fileSn\":\"test-file\"},{\"originalFileName\":\"작업 안내.txt\",\"fileSize\":\"1024\",\"fileSn\":\"second-file\"}]");
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(response) };
+            string json = WithAttachments ? Fixture("<table><tr><td>본문 테스트</td></tr></table><img id='remote-image' src='https://mail-images.example.test/pixel.png'><script>window.injected=true</script>",
+                new object[] { new { originalFileName = "검증용 도면", fileExtsn = "pdf", fileSize = "2048", fileSn = "test-file" },
+                    new { originalFileName = "작업 안내", fileSize = "1024", fileSn = "second-file" } }) : Fixture();
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) };
         }
     }
     private static AmaranthClient Client(Handler handler)
@@ -56,6 +60,22 @@ internal static class MailBodyTests
         var parsed = AmaranthClient.ParseMailBodyResponse(attached,123);
         Check(parsed.MailboxEmail == "test@example.com" && parsed.EmployeeSequence == "77" && parsed.Attachments[0].SizeBytes == 2048, "다운로드 계정과 크기 매핑");
         Check(parsed.AttachmentCount == 1 && parsed.Attachments[0].FileName == "도면 & 부품.pdf" && parsed.Attachments[0].SizeText == "2 KB" && parsed.Attachments[0].FileId == "file-1", "첨부파일 목록 매핑");
+        foreach (var sample in new (string Name, string Extension, string Expected)[] {
+            ("월간 보고서", "pdf", "월간 보고서.pdf"),
+            ("원가.v2", ".xlsx", "원가.v2.xlsx"),
+            ("설계.2026.12.03", "hwpx", "설계.2026.12.03.hwpx"),
+            ("정산.XLSX", "xlsx", "정산.XLSX"),
+            ("자료.tar.gz", "gz", "자료.tar.gz"),
+            ("도면.pdf", "exe", "도면.pdf"),
+            ("README", "", "README"),
+            ("안내", "../pdf", "안내"),
+            ("", "txt", "이름 없는 첨부파일.txt")
+        })
+        {
+            string json = Fixture(files: new[] { new { originalFileName = sample.Name, fileExtsn = sample.Extension } });
+            var mail = AmaranthClient.ParseMailBodyResponse(json, 123);
+            Check(mail.Attachments.Single().FileName == sample.Expected, "첨부파일 이름과 확장자 복원 " + sample.Expected);
+        }
         Check(body.Subject == "메일 제목" && body.From == "Sender <sender@example.com>" && body.Html.Contains("<table>"), "디코딩된 헤더와 원문 HTML");
         Check(MailBodyHtml.Create(AmaranthClient.ParseMailBodyResponse(Fixture(""),123)).Contains("&lt;텍스트&gt;"), "일반 텍스트는 이스케이프해야 합니다.");
         Check(MailBodyHtml.Create(new MailBody()).Contains("본문이 없는"), "빈 본문 안내");
@@ -127,7 +147,8 @@ internal static class MailBodyTests
                 await download;
                 await Task.Delay(100);
                 Check(inbox.IsEnabled, "다운로드가 끝나면 목록을 다시 쓸 수 있어야 함");
-                Check(Directory.GetFiles(folder).Length == 2 && allButton.IsEnabled && list.IsEnabled
+                Check(File.Exists(Path.Combine(folder, "검증용 도면.pdf")) && File.Exists(Path.Combine(folder, "작업 안내.txt"))
+                    && Directory.GetFiles(folder).Length == 2 && allButton.IsEnabled && list.IsEnabled
                     && ((TextBlock)window.FindName("DownloadStatusText")).Text.Contains("2개 저장")
                     && ((Button)window.FindName("CancelDownloadButton")).Visibility == Visibility.Collapsed, "전체 저장 완료 및 UI 복원");
                 var panel = (FrameworkElement)mailView.Content;   // 목록 + 본문 2단 전체

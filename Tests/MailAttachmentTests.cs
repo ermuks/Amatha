@@ -10,6 +10,7 @@ using System.Text.Json;
 using Amaranth10API.Helpers;
 using Amaranth10API.Models;
 using Amaranth10API.Services;
+using Amaranth10API.Views;
 
 namespace Amaranth10API.Tests;
 internal static class MailAttachmentTests
@@ -116,8 +117,69 @@ internal static class MailAttachmentTests
             throw new Exception("빈 첨부 목록 또는 임시 파일 정리");
     }
 
+    public static void VerifyDownloadNames()
+    {
+        string folder = Path.Combine(AppContext.BaseDirectory, "test-data", "extensions-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        string json = MailBodyTests.Fixture(files: new object[] {
+            new { fileSn = "sheet", originalFileName = "경비 정산", fileExtsn = "xlsx" },
+            new { fileSn = "report", originalFileName = "출장 보고서" },
+            new { fileSn = "unnamed", originalFileName = "" },
+            new { fileSn = "readme", originalFileName = "README" }
+        });
+        var body = AmaranthClient.ParseMailBodyResponse(json, 123);
+        var session = new AmaranthSession { AuthToken = "fixture", HashKey = "fixture" };
+        var client = new AmaranthClient();
+        var handler = new BatchHandler();
+        handler.Dispositions["sheet"] = new ContentDispositionHeaderValue("attachment") { FileName = "download.bin" };
+        handler.Dispositions["report"] = ContentDispositionHeaderValue.Parse("attachment; filename=\"fallback.txt\"; filename*=UTF-8''"
+            + Uri.EscapeDataString("서버 원본.hwpx"));
+        handler.Dispositions["unnamed"] = ContentDispositionHeaderValue.Parse("attachment; filename=\"../meeting notes.pdf\"");
+        using var http = new HttpClient(handler);
+        typeof(AmaranthClient).GetField("_attachmentHttpClient", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(client, http);
+
+        string? sheet = client.SaveMailAttachmentAsAsync(session, body, body.Attachments[0],
+            name => RenameInSaveDialog(name, Path.Combine(folder, "비용 내역"))).GetAwaiter().GetResult();
+        if (sheet != Path.Combine(folder, "비용 내역.xlsx") || File.ReadAllText(sheet) != "sheet")
+            throw new Exception("개별 저장 창에서 이름을 바꿔도 원래 확장자를 유지해야 합니다.");
+        if (RenameInSaveDialog("원본.xlsx", Path.Combine(folder, "별도 이름.csv")) != Path.Combine(folder, "별도 이름.csv")
+            || RenameInSaveDialog("README", Path.Combine(folder, "안내")) != Path.Combine(folder, "안내"))
+            throw new Exception("저장 창에서 지정한 확장자와 원래 확장자가 없는 파일 보존");
+
+        string? report = client.SaveMailAttachmentAsAsync(session, body, body.Attachments[1],
+            name => Path.Combine(folder, name)).GetAwaiter().GetResult();
+        if (report != Path.Combine(folder, "출장 보고서.hwpx") || File.ReadAllText(report) != "report" || handler.Calls != 2)
+            throw new Exception("다운로드 응답의 filename* 확장자를 단일 요청으로 개별 저장");
+        string[] beforeCancel = Directory.GetFiles(folder);
+        if (client.SaveMailAttachmentAsAsync(session, body, body.Attachments[0], _ => null).GetAwaiter().GetResult() != null || handler.Calls != 2
+            || client.SaveMailAttachmentAsAsync(session, body, body.Attachments[1], _ => null).GetAwaiter().GetResult() != null || handler.Calls != 3
+            || !Directory.GetFiles(folder).OrderBy(x => x).SequenceEqual(beforeCancel.OrderBy(x => x)))
+            throw new Exception("파일명 선택 취소 후 파일 생성 또는 추가 다운로드");
+
+        var result = client.DownloadAllMailAttachmentsAsync(session, body, folder).GetAwaiter().GetResult();
+        if (result.SavedCount != 4 || result.FailedFiles.Count != 0 || handler.Calls != 7
+            || File.ReadAllText(Path.Combine(folder, "경비 정산.xlsx")) != "sheet"
+            || File.ReadAllText(Path.Combine(folder, "출장 보고서 (1).hwpx")) != "report"
+            || File.ReadAllText(Path.Combine(folder, "meeting notes.pdf")) != "unnamed"
+            || File.ReadAllText(Path.Combine(folder, "README")) != "readme")
+            throw new Exception("전체 다운로드에서 확장자, 이름 충돌, 응답 파일명 보존");
+    }
+
+    private static string RenameInSaveDialog(string suggestedName, string typedPath)
+    {
+        var factory = typeof(MailBodyView).GetMethod("CreateAttachmentSaveDialog", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var dialog = (Microsoft.Win32.SaveFileDialog)factory.Invoke(null, new object[] { suggestedName });
+        if (dialog.FileName != suggestedName || !dialog.OverwritePrompt) throw new Exception("저장 창 기본 파일명과 덮어쓰기 확인");
+        dialog.FileName = typedPath;
+        // 실제 WPF 대화상자가 확인 버튼에서 수행하는 확장자 처리와 최종 경로 검사를 실행합니다.
+        var processNames = typeof(Microsoft.Win32.FileDialog).GetMethod("ProcessFileNames", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        if (!(bool)processNames.Invoke(dialog, null)) throw new Exception("저장 창 파일명 확인 실패");
+        return dialog.FileName;
+    }
+
     private sealed class BatchHandler : HttpMessageHandler
     {
+        public Dictionary<string, ContentDispositionHeaderValue> Dispositions { get; } = new();
         public int Calls;
         public bool FailSecond;
         public CancellationTokenSource? CancelSecond;
@@ -128,8 +190,10 @@ internal static class MailAttachmentTests
             token.ThrowIfCancellationRequested();
             string form = await request.Content!.ReadAsStringAsync();
             string fileId = WebUtility.UrlDecode(form.Split('&').Single(x => x.StartsWith("fileSn=")).Substring(7));
-            return new HttpResponseMessage(FailSecond && Calls == 2 ? HttpStatusCode.Forbidden : HttpStatusCode.OK)
+            var response = new HttpResponseMessage(FailSecond && Calls == 2 ? HttpStatusCode.Forbidden : HttpStatusCode.OK)
                 { Content = new ByteArrayContent(Encoding.UTF8.GetBytes(fileId)) };
+            if (Dispositions.TryGetValue(fileId, out var header)) response.Content.Headers.ContentDisposition = header;
+            return response;
         }
     }
 

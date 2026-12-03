@@ -38,6 +38,7 @@ internal static class Program
         }
         Run("첨부파일 저장·실패·취소·파일명", MailAttachmentTests.Verify);
         Run("첨부 전체 다운로드·중복 이름·일부 실패·취소", MailAttachmentTests.VerifyBatch);
+        Run("메일 첨부 확장자 복원·이름 변경·개별 및 전체 저장", MailAttachmentTests.VerifyDownloadNames);
         Run("메일 상세 조회·헤더·본문·오류·취소", MailBodyTests.Verify);
         Run("받은메일 응답·서명·페이지·취소", MailTests.Verify);
         Run("조용한 업데이트의 경로·인자 검증", SilentUpdateArguments);
